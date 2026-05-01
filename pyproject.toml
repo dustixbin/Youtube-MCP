@@ -23,5 +23,5 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "pytube2>=15.0.12",
     "youtube-search>=2.1.2",
-    "youtube-transcript-api==0.6.3",
+    "youtube-transcript-api==1.2.4",
 ]

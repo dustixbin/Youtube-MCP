@@ -3,7 +3,7 @@ from typing import List
 from mcp.server import Server
 from mcp.types import Tool, TextContent, ListToolsResult, INVALID_PARAMS
 from mcp.server.stdio import stdio_server
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import McpError, ErrorData
 from langchain_community.tools import YouTubeSearchTool
 from langchain_community.document_loaders import YoutubeLoader
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -14,6 +14,7 @@ import logging
 from datetime import datetime
 
 DATA_DIR = "./data"
+
 
 # Ensure directories exist
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -92,6 +93,97 @@ async def serve(read, write, options):
         except Exception:
             return str(text)
 
+    async def fetch_transcript_with_timeout(video_url: str, timeout: int = 30) -> str:
+        """Try multiple transcript retrieval methods with a timeout and fallbacks."""
+        from urllib.parse import urlparse, parse_qs
+        import asyncio
+
+        def extract_video_id(url: str) -> str:
+            parsed = urlparse(url)
+            query = parse_qs(parsed.query)
+            if 'v' in query:
+                return query['v'][0]
+            return parsed.path.split('/')[-1]
+
+        video_id = extract_video_id(video_url)
+
+        async def try_youtubeloader():
+            try:
+                def load_sync():
+                    loader = YoutubeLoader.from_youtube_url(
+                        youtube_url=video_url,
+                        language=['en'],
+                        add_video_info=False,
+                        continue_on_failure=True,
+                    )
+                    docs = loader.load()
+                    return docs
+
+                docs = await asyncio.to_thread(load_sync)
+                if docs:
+                    return docs[0].page_content
+                raise RuntimeError('YoutubeLoader returned no documents')
+            except Exception as e:
+                logger.debug('YoutubeLoader failed: %s', e)
+                raise
+
+        async def try_youtube_transcript_api():
+            try:
+                def fetch_sync():
+                    from youtube_transcript_api import YouTubeTranscriptApi
+
+                    ytt = YouTubeTranscriptApi()
+                    # new API: list -> find_transcript -> fetch
+                    transcript_list = ytt.list(video_id)
+                    try:
+                        transcript = transcript_list.find_transcript(['en'])
+                    except Exception:
+                        transcript = transcript_list.find_transcript(['en'])
+                    fetched = transcript.fetch()
+                    # fetched may be object with .snippets or list of dicts
+                    if hasattr(fetched, 'snippets'):
+                        pieces = [s.text for s in fetched.snippets]
+                        return ' '.join(pieces)
+                    else:
+                        return ' '.join([p.get('text', '') for p in fetched])
+
+                return await asyncio.to_thread(fetch_sync)
+            except Exception as e:
+                logger.debug('youtube_transcript_api failed: %s', e)
+                raise
+
+        async def try_youtubetranscript_site():
+            try:
+                import requests
+                r = await asyncio.to_thread(lambda: requests.get(f'https://youtubetranscript.com/?server_vid={video_id}', headers={'User-Agent':'Mozilla/5.0'}, timeout=15))
+                if r.status_code == 200 and '<transcript' in r.text:
+                    # very small parser: extract text elements
+                    from xml.etree import ElementTree as ET
+                    root = ET.fromstring(r.text)
+                    texts = [t.text for t in root.findall('.//text') if t.text]
+                    return ' '.join(texts)
+                raise RuntimeError('youtubetranscript site returned no transcript')
+            except Exception as e:
+                logger.debug('youtubetranscript.com fallback failed: %s', e)
+                raise
+
+        # Try methods in order with overall timeout: prefer direct API, then loader, then external site
+        try:
+            return await asyncio.wait_for(try_youtube_transcript_api(), timeout=timeout)
+        except Exception:
+            logger.info('youtube_transcript_api attempt failed or timed out, trying YoutubeLoader')
+
+        try:
+            return await asyncio.wait_for(try_youtubeloader(), timeout=timeout)
+        except Exception:
+            logger.info('YoutubeLoader attempt failed or timed out, trying external site')
+
+        try:
+            return await asyncio.wait_for(try_youtubetranscript_site(), timeout=timeout)
+        except Exception as e:
+            logger.error('All transcript methods failed: %s', e, exc_info=True)
+            raise
+
     # Register the list_tools handler
     @server.list_tools()
     async def list_tools() -> List[Tool]:
@@ -164,24 +256,17 @@ async def serve(read, write, options):
                 return [TextContent(type="text", text=cleaned_results)]
             
             elif name == "get-transcript":
-                languages = ["en", "es", "fr", "pt", "it", "id", "de", "zh", "ko", "ja", "ar", "hi", "bn", "sw", "yo"]  # English, Spanish, French, Portuguese, Italian, Indonesian, German, Chinese, Korean, Japanese, Arabic, Hindi, Bengali, Swahili, Yoruba
-                # Extract video_id from URL, handling URLs with additional parameters
-                video_url = arguments["video_url"] if len(arguments["video_url"].split("&")) == 1 else arguments["video_url"].split("&")[0]  # Extract video_id from URL when the url is like https://www.youtube.com/watch?v=VIDEO_ID&...
-                # Use YoutubeLoader with languages parameter
-                loader = YoutubeLoader.from_youtube_url(
-                    youtube_url=video_url,
-                    language=languages,
-                    add_video_info=False,
-                    continue_on_failure=True
-                )
-                # Load transcript and extract text
-                documents = loader.load()
-                if documents:
-                    transcript_text = documents[0].page_content
+                video_url = arguments.get("video_url")
+                if not video_url:
+                    return [TextContent(type="text", text="video_url is required")]
+                try:
+                    transcript_text = await fetch_transcript_with_timeout(video_url, timeout=30)
                     cleaned_transcript = clean_text(transcript_text)
                     return [TextContent(type="text", text=cleaned_transcript)]
-                else:
-                    return [TextContent(type="text", text="No transcript found for this video.")]
+                except Exception as e:
+                    logger.error("Transcript retrieval failed for %s: %s", video_url, e, exc_info=True)
+                    # Return a clear message instead of crashing the server
+                    return [TextContent(type="text", text=f"Transcript retrieval failed: {e}")]
             
             elif name == "store-video-info":
                 languages = ["en", "es", "fr", "pt", "it", "id", "de", "zh", "ko", "ja", "ar", "hi", "bn", "sw", "yo"]
@@ -244,7 +329,8 @@ async def serve(read, write, options):
                 
         except Exception as e:
             logger.error(f"Error handling tool call: {e}", exc_info=True)
-            raise McpError(INVALID_PARAMS, str(e))
+            # McpError expects an ErrorData object; wrap the error so MCP conveys code+message
+            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(e))) from e
 
     # Create initialization options
     options = server.create_initialization_options()
