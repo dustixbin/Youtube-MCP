@@ -13,6 +13,7 @@ source/
 .env
 mcp_server_tavily/
 data/
+tools/
 Resources/
 .cursorignore
 testing/
