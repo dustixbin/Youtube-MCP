@@ -56,12 +56,56 @@ async def serve(read, write, options):
     youtube_search = YouTubeSearchTool()
     logger.debug("Initialized YouTube Search Tool")
     
-    embeddings = GoogleGenerativeAIEmbeddings(
-        model="models/embedding-001",
-        google_api_key=os.getenv("GOOGLE_API_KEY"),
-        task_type="retrieval_document"  # Set default task type for document storage
-    )
-    logger.debug("Initialized Google Generative AI Embeddings")
+    # helper: discover a supported Google GenAI embedding model
+    def discover_supported_embedding_model(api_key: str):
+        try:
+            import httpx
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+            r = httpx.get(url, timeout=15)
+            r.raise_for_status()
+            data = r.json()
+            models = data.get('models') or data.get('model') or []
+            for m in models:
+                name = m.get('name') or m.get('model') or m.get('id') or ''
+                if not name:
+                    continue
+                if 'embed' in name.lower() or 'embedding' in name.lower():
+                    return name
+                for key in ('supportedMethods', 'features', 'capabilities'):
+                    val = m.get(key)
+                    if isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, str) and 'embed' in item.lower():
+                                return name
+            # fallback candidates
+            candidates = ['textembedding-gecko-001', 'textembedding-gecko', 'models/textembedding-gecko-001', 'models/textembedding-gecko', 'models/embedding-001']
+            for c in candidates:
+                for m in models:
+                    if c.lower() in (m.get('name','').lower()):
+                        return m.get('name')
+        except Exception:
+            return None
+
+    # helper: deterministic down-sample to target_dim
+    def downsample_vector(vec, target_dim=768):
+        n = len(vec)
+        if n == target_dim:
+            return list(float(x) for x in vec)
+        if n % target_dim == 0:
+            block = n // target_dim
+            out = []
+            for i in range(target_dim):
+                start = i * block
+                s = 0.0
+                for j in range(start, start + block):
+                    s += float(vec[j])
+                out.append(s / block)
+            return out
+        out = []
+        for i in range(target_dim):
+            idx = int(i * n / target_dim)
+            out.append(float(vec[min(idx, n - 1)]))
+        return out
     
     db = lancedb.connect('youtube_db')
     logger.debug("Connected to LanceDB database")
@@ -269,58 +313,80 @@ async def serve(read, write, options):
                     return [TextContent(type="text", text=f"Transcript retrieval failed: {e}")]
             
             elif name == "store-video-info":
-                languages = ["en", "es", "fr", "pt", "it", "id", "de", "zh", "ko", "ja", "ar", "hi", "bn", "sw", "yo"]
                 # Extract video_id from URL, handling URLs with additional parameters
-                video_url = arguments["video_url"] if len(arguments["video_url"].split("&")) == 1 else arguments["video_url"].split("&")[0]  # Extract video_id from URL when the url is like https://www.youtube.com/watch?v=VIDEO_ID&...
-                # Use YoutubeLoader with languages parameter
-                loader = YoutubeLoader.from_youtube_url(
-                    youtube_url=video_url,
-                    language=languages,
-                    add_video_info=True,
-                    continue_on_failure=True
-                )
-                # Load transcript and extract text
-                documents = loader.load()
-                if documents:
-                    transcript_text = documents[0].page_content
-                    cleaned_content = clean_text(transcript_text)
-                    vector = embeddings.embed_documents(
-                        [cleaned_content],
-                        task_type="retrieval_document"
-                    )[0]
-                    # Use provided metadata and add video metadata from document if available
-                    cleaned_metadata = {
-                        k: clean_text(str(v)) if isinstance(v, str) else v
-                        for k, v in arguments.get("metadata", {}).items()
-                    }
-                    # Add video_id to metadata
+                video_url = arguments["video_url"] if len(arguments["video_url"].split("&")) == 1 else arguments["video_url"].split("&")[0]
+                # Retrieve transcript (tries direct API first, then loader, then external site)
+                try:
+                    transcript_text = await fetch_transcript_with_timeout(video_url, timeout=60)
+                except Exception as e:
+                    logger.error('Failed to fetch transcript for %s: %s', video_url, e, exc_info=True)
+                    return [TextContent(type="text", text=f"Transcript retrieval failed: {e}")]
+
+                cleaned_content = clean_text(transcript_text)
+
+                # Generate embedding if API key provided
+                vector = None
+                api_key = os.getenv('GOOGLE_API_KEY')
+                if api_key:
+                    try:
+                        chosen = discover_supported_embedding_model(api_key) or 'textembedding-gecko-001'
+                        logger.info('Using embedding model: %s', chosen)
+                        emb = GoogleGenerativeAIEmbeddings(model=chosen, google_api_key=api_key, task_type='retrieval_document')
+                        vector = emb.embed_documents([cleaned_content])[0]
+                        if vector and len(vector) != 768:
+                            vector = downsample_vector(vector, 768)
+                            logger.info('Down-sampled embedding to 768 dims')
+                    except Exception as e:
+                        logger.error('Embedding generation failed: %s', e, exc_info=True)
+                        vector = None
+
+                # Prepare metadata
+                cleaned_metadata = {
+                    k: clean_text(str(v)) if isinstance(v, str) else v
+                    for k, v in arguments.get("metadata", {}).items()
+                }
+                try:
                     cleaned_metadata["video_id"] = YoutubeLoader.extract_video_id(youtube_url=video_url)
-                    videos_table.add([{
-                        "id": video_url,
-                        "text": cleaned_content,
-                        "metadata": cleaned_metadata,
-                        "vector": vector
-                    }])
-                    return [TextContent(type="text", text=f"Successfully stored video information for {cleaned_metadata.get('video_id')}")]
+                except Exception:
+                    cleaned_metadata["video_id"] = video_url
+
+                record = {
+                    "id": video_url,
+                    "text": cleaned_content,
+                    "metadata": cleaned_metadata,
+                }
+                if vector is not None:
+                    record["vector"] = vector
                 else:
-                    return [TextContent(type="text", text="No transcript found for this video.")]
+                    logger.info('No vector available; inserting without vector')
+
+                videos_table.add([record])
+                return [TextContent(type="text", text=f"Successfully stored video information for {cleaned_metadata.get('video_id')}")]
                 
             elif name == "search-transcripts":
-                query_vector = embeddings.embed_query(
-                    arguments["query"],
-                    task_type="retrieval_query"
-                )
+                api_key = os.getenv('GOOGLE_API_KEY')
+                if api_key:
+                    try:
+                        chosen = discover_supported_embedding_model(api_key) or 'textembedding-gecko-001'
+                        emb = GoogleGenerativeAIEmbeddings(model=chosen, google_api_key=api_key, task_type='retrieval_query')
+                        query_vector = emb.embed_query(arguments["query"]) if hasattr(emb, 'embed_query') else emb.embed_documents([arguments["query"]])[0]
+                    except Exception as e:
+                        logger.error('Embedding query generation failed: %s', e, exc_info=True)
+                        return [TextContent(type="text", text=f"Embedding generation failed: {e}")]
+                else:
+                    return [TextContent(type="text", text="GOOGLE_API_KEY not configured for semantic search")]
+
                 results = videos_table.search(
                     query_vector
                 ).limit(int(arguments.get("limit", 3))).to_pandas()
-                
+
                 formatted_results = []
                 for result in results.itertuples():
                     formatted_results.append({
                         "video_url": result.id,
                         "metadata": getattr(result, "metadata", {}),
                         "text_sample": result.text[:200] + "..." if len(result.text) > 200 else result.text,
-                        "score": float(getattr(result, "_4", 0.0))  # LanceDB score is in the last column
+                        "score": float(getattr(result, "_4", 0.0))
                     })
                 return [TextContent(type="text", text=str(formatted_results))]
                 
